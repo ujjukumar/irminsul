@@ -11,13 +11,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
+  test:
     runs-on: windows-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: windows-${{ github.ref }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
 
@@ -28,23 +23,42 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Format
         run: cargo fmt --check
 
+      # Test before clippy so clippy reuses the compiled dev dependencies.
+      - name: Test
+        run: cargo test --locked
+
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -Dwarnings
 
-      - name: Test
-        run: cargo test --locked
+  build:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-dist-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       # Give every main build its own three-part version, e.g. 3.0.42, so the
       # in-app updater can tell builds apart. The change is never committed.
       - name: Set build version
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         id: version
         shell: pwsh
         run: |
@@ -61,13 +75,11 @@ jobs:
       # scripts. x86-64-v3 enables AVX2, and a static CRT drops the
       # dependency on the Visual C++ redistributable.
       - name: Build
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3 -C target-feature=+crt-static
 
       - name: Package
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist -Force | Out-Null
@@ -75,24 +87,40 @@ jobs:
           $hash = (Get-FileHash dist/irminsul-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$hash  irminsul-windows-x64.exe`n")
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: irminsul-windows-x64
+          path: dist/
+
+  publish:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: irminsul-windows-x64
+          path: dist
+
       - name: Write release notes
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        shell: pwsh
         env:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message || 'manual build' }}
         run: |
-          $first = ($env:COMMIT_MESSAGE -split "`r?`n")[0]
-          @(
-            "Built from $($env:GITHUB_SHA.Substring(0, 7)): $first"
-            ""
-            "Optimized Windows x64 build. Needs a CPU with AVX2 (Intel Haswell, AMD Zen, or newer)."
-          ) | Set-Content notes.md
+          {
+            echo "Built from ${GITHUB_SHA::7}: $(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)"
+            echo
+            echo "Optimized Windows x64 build.  Needs a CPU with AVX2 (Intel Haswell, AMD Zen, or newer)."
+          } > notes.md
 
       - uses: ncipollo/release-action@v1
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
-          tag: v${{ steps.version.outputs.version }}
-          name: v${{ steps.version.outputs.version }}
+          tag: v${{ needs.build.outputs.version }}
+          name: v${{ needs.build.outputs.version }}
           commit: ${{ github.sha }}
           bodyFile: notes.md
           generateReleaseNotes: true
