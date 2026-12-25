@@ -503,15 +503,15 @@ impl IrminsulApp {
         ));
 
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::new("Yes")).clicked() {
-                if let Err(e) = self.ui_message_tx.send(Message::UpdateAcknowledged) {
-                    tracing::error!("Unable to send UI message: {e}");
-                }
+            if ui.add(egui::Button::new("Yes")).clicked()
+                && let Err(e) = self.ui_message_tx.send(Message::UpdateAcknowledged)
+            {
+                tracing::error!("Unable to send UI message: {e}");
             }
-            if ui.add(egui::Button::new("No")).clicked() {
-                if let Err(e) = self.ui_message_tx.send(Message::UpdateCanceled) {
-                    tracing::error!("Unable to send UI message: {e}");
-                }
+            if ui.add(egui::Button::new("No")).clicked()
+                && let Err(e) = self.ui_message_tx.send(Message::UpdateCanceled)
+            {
+                tracing::error!("Unable to send UI message: {e}");
             }
         });
     }
@@ -592,10 +592,10 @@ impl IrminsulApp {
             ConfirmationType::Update => "New data available",
         };
         ui.label(label.to_string());
-        if ui.add(egui::Button::new("Download")).clicked() {
-            if let Err(e) = self.ui_message_tx.send(Message::DownloadAcknowledged) {
-                tracing::error!("Unable to send UI message{e}");
-            }
+        if ui.add(egui::Button::new("Download")).clicked()
+            && let Err(e) = self.ui_message_tx.send(Message::DownloadAcknowledged)
+        {
+            tracing::error!("Unable to send UI message{e}");
         }
     }
 

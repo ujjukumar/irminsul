@@ -464,10 +464,8 @@ impl Monitor {
 
         for command in commands {
             let _span = tracing::info_span!("packet id {}", command.command_id);
-            if log_packets {
-                if let Err(e) = log_command(&command) {
-                    tracing::info!("error logging command {e}");
-                }
+            if log_packets && let Err(e) = log_command(&command) {
+                tracing::info!("error logging command {e}");
             }
 
             if let Some(items) = matches_item_packet(&command) {

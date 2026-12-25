@@ -69,10 +69,9 @@ impl Wish {
                                 }
                             } else if let Some(web_cache_dir) = &self.web_cache_path
                                 && &event.path == web_cache_dir
+                                && let Err(e) = self.handle_web_cache_dir_update().await
                             {
-                                if let Err(e) = self.handle_web_cache_dir_update().await {
-                                    tracing::info!("no url found in web cache dir: {e}");
-                                }
+                                tracing::info!("no url found in web cache dir: {e}");
                             }
                         }
                     }
@@ -231,10 +230,10 @@ fn output_log_candidates() -> Vec<PathBuf> {
     // Chinese ones) work, and the Chinese client directory is checked as well.
     let mut roots = Vec::new();
     for var in ["USERPROFILE", "HOME"] {
-        if let Ok(value) = env::var(var) {
-            if !value.is_empty() {
-                roots.push(PathBuf::from(value));
-            }
+        if let Ok(value) = env::var(var)
+            && !value.is_empty()
+        {
+            roots.push(PathBuf::from(value));
         }
     }
 

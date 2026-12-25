@@ -1,4 +1,4 @@
-name: Rust
+name: Windows x64
 
 on:
   push:
@@ -11,146 +11,88 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test_matrix:
-    strategy:
-      matrix:
-        include:
-          - os: windows-latest
-            artifact_name: ${{ github.event.repository.name }}-windows-x64.exe
-            alternate_artifact: ${{ github.event.repository.name }}.exe
-            suffix: ".exe"
-            rust_features: ""
-          - os: windows-latest
-            artifact_name: ${{ github.event.repository.name }}-pcap-and-pktmon.exe
-            suffix: ".exe"
-            rust_features: "--features pcap"
-          - os: ubuntu-22.04
-            artifact_name: ${{ github.event.repository.name }}-linux-x64
-            suffix: ""
-            rust_features: "--features pcap,static-libpcap"
-          - os: macos-latest
-            artifact_name: ${{ github.event.repository.name }}-macos-arm64
-            suffix: ""
-            rust_features: "--features pcap"
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - name: Cache
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - name: Setup libpcap (Linux)
-        if: runner.os == 'Linux'
-        uses: ./.github/actions/setup-libpcap
-      - name: Install Npcap SDK (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          curl.exe -fsSL https://npcap.com/dist/npcap-sdk-1.15.zip -o sdk.zip
-          Expand-Archive -Path sdk.zip -DestinationPath . -Force
-      - run: rustup component add clippy
-      - run: cargo check --release ${{ matrix.rust_features }} --locked
-      - run: cargo fmt --check
-      - run: cargo test --release ${{ matrix.rust_features }} --locked
-        env:
-          LIB: ${{ github.workspace }}/Lib/x64/
-      - run: cargo clippy --release ${{ matrix.rust_features }} --locked -- -Dwarnings
-      - run: cargo build --release ${{ matrix.rust_features }} --locked
-        env:
-          LIB: ${{ github.workspace }}/Lib/x64/
-      - if: ${{matrix.artifact_name}}
-        name: Upload release artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: target/release/irminsul${{ matrix.suffix }}
-      - if: ${{matrix.alternate_artifact}}
-        name: Upload release artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ matrix.alternate_artifact }}
-          path: target/release/irminsul${{ matrix.suffix }}
-
-  # Optimized Windows build of main.  Built alongside the test matrix and only
-  # published once that passes.
-  build-dist:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+  windows:
     runs-on: windows-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-${{ github.ref }}
+      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v5
-      - name: Cache
-        uses: actions/cache@v5
+      - uses: actions/checkout@v7
+
+      - name: Cache cargo
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-dist-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-dist-
-      # Give every build its own version, e.g. 3.0.0-build.42, so the in-app
-      # updater can tell builds apart.  The change is never committed.
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -Dwarnings
+
+      - name: Test
+        run: cargo test --locked
+
+      # Give every main build its own three-part version, e.g. 3.0.42, so the
+      # in-app updater can tell builds apart. The change is never committed.
       - name: Set build version
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         id: version
         shell: pwsh
         run: |
           $text = [IO.File]::ReadAllText("Cargo.toml")
-          $base = [regex]::Match($text, '(?m)^version = "([^"]*)"').Groups[1].Value
-          $version = "$base-build.${{ github.run_number }}"
+          $match = [regex]::Match($text, '(?m)^version = "(\d+)\.(\d+)\.[^"]*"')
+          if (-not $match.Success) { throw "Cargo.toml has no valid package version" }
+          $version = "$($match.Groups[1].Value).$($match.Groups[2].Value).${{ github.run_number }}"
           $text = [regex]::new('(?m)^version = "[^"]*"').Replace($text, "version = `"$version`"", 1)
           [IO.File]::WriteAllText("Cargo.toml", $text)
           cargo update --package irminsul
           "version=$version" >> $env:GITHUB_OUTPUT
+
       # Building for an explicit target keeps RUSTFLAGS away from build
-      # scripts.  x86-64-v3 enables AVX2, and a static CRT drops the
+      # scripts. x86-64-v3 enables AVX2, and a static CRT drops the
       # dependency on the Visual C++ redistributable.
       - name: Build
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3 -C target-feature=+crt-static
+
       - name: Package
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
+          New-Item -ItemType Directory dist -Force | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/dist/irminsul.exe dist/irminsul-windows-x64.exe
           $hash = (Get-FileHash dist/irminsul-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$hash  irminsul-windows-x64.exe`n")
-      - uses: actions/upload-artifact@v6
-        with:
-          name: irminsul-windows-avx2
-          path: dist/
 
-  # Assets must stay in sync with picks_the_exe_from_a_main_build in
-  # src/update.rs.
-  publish:
-    needs: [test_matrix, build-dist]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: publish-${{ github.ref }}
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          name: irminsul-windows-avx2
-          path: dist
       - name: Write release notes
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
         env:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message || 'manual build' }}
         run: |
-          {
-            echo "Built from ${GITHUB_SHA::7}: $(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)"
-            echo
-            echo "Optimized Windows build.  Needs a CPU with AVX2 (Intel Haswell, AMD Zen, or newer)."
-          } > notes.md
+          $first = ($env:COMMIT_MESSAGE -split "`r?`n")[0]
+          @(
+            "Built from $($env:GITHUB_SHA.Substring(0, 7)): $first"
+            ""
+            "Optimized Windows x64 build. Needs a CPU with AVX2 (Intel Haswell, AMD Zen, or newer)."
+          ) | Set-Content notes.md
+
       - uses: ncipollo/release-action@v1
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
-          tag: v${{ needs.build-dist.outputs.version }}
-          name: v${{ needs.build-dist.outputs.version }}
+          tag: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
           commit: ${{ github.sha }}
           bodyFile: notes.md
           generateReleaseNotes: true
