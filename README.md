@@ -19,6 +19,8 @@ The release exe needs a CPU with AVX2 (Intel Haswell, AMD Zen or newer).
 3. Launch Genshin and log in. Capture must already be running when you log in.
 4. Export to Genshin Optimizer by copying to the clipboard or saving to a file.
 
+Every completed capture is also exported automatically: the full GOOD JSON and achievements JSON are written to the exports folder and replaced on the next capture of that account. On Windows the folder is `%APPDATA%\Irminsul\data\exports`; the folder button in the Genshin Optimizer section opens it.
+
 The Activity panel shows what Irminsul is doing. Each account (UID) is saved separately, so you can log in to another account and capture it too.
 
 ## Command line options

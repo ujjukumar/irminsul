@@ -25,7 +25,7 @@ use crate::player_data::ExportSettings;
 use crate::update::check_for_app_update;
 use crate::{
     AppState, ConfirmationType, LinkStatus, Message, ReloadHandle, State, TracingLevel, admin,
-    capture, open_log_dir, wish,
+    capture, open_exports_dir, open_log_dir, wish,
 };
 
 const INFO_COLOR: Color32 = Color32::from_gray(170);
@@ -877,6 +877,16 @@ impl IrminsulApp {
                         .clicked()
                     {
                         self.optimizer_settings_open = true;
+                    }
+
+                    if ui
+                        .button(icons::ICON_FOLDER_OPEN)
+                        .on_hover_text("Open the folder where captures are exported automatically")
+                        .clicked()
+                    {
+                        thread::spawn(|| {
+                            let _ = open_exports_dir();
+                        });
                     }
 
                     ui.add_enabled_ui(

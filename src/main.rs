@@ -219,6 +219,20 @@ fn open_log_dir() -> Result<()> {
     Ok(())
 }
 
+/// Folder where completed captures are automatically exported.
+pub fn exports_dir() -> Result<PathBuf> {
+    let mut dir = eframe::storage_dir(APP_ID).context("Storage dir not found")?;
+    dir.push("exports");
+    Ok(dir)
+}
+
+pub fn open_exports_dir() -> Result<()> {
+    let dir = exports_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    open::that(dir)?;
+    Ok(())
+}
+
 fn tracing_init() -> Result<(tracing_appender::non_blocking::WorkerGuard, ReloadHandle)> {
     let appender = tracing_appender::rolling::Builder::new()
         .filename_prefix("log")

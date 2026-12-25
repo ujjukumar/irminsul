@@ -22,7 +22,7 @@ use crate::activity::{self, Level, format_count};
 use crate::capture::{BackendType, CaptureError, create_capture};
 use crate::decoder_events::{self, DecoderEvent};
 use crate::player_data::Achievement;
-use crate::{APP_ID, AppState, LinkStatus, Message, State};
+use crate::{APP_ID, AppState, LinkStatus, Message, State, exports_dir};
 
 /// How long game traffic may flow without a connection handshake before
 /// concluding that Genshin logged in before capture started.
@@ -140,7 +140,7 @@ impl Monitor {
         let mut app_state = AppStateManager::new(state_tx.borrow().clone(), state_tx.clone());
         let game_data = get_database(&mut app_state, &mut ui_message_rx).await?;
 
-        let mut accounts = Accounts::new(Arc::new(game_data), accounts_dir());
+        let mut accounts = Accounts::new(Arc::new(game_data), accounts_dir(), exports_dir().ok());
         let (loaded, errors) = accounts.load_saved();
         for error in errors {
             activity::warning(error);
@@ -561,8 +561,17 @@ impl Monitor {
         let kind = captured.kind();
         let count = captured.count();
 
-        if let Err(e) = self.accounts.record(id, captured, proto_data, captured_at) {
-            activity::warning(format!("Couldn't save {id} to disk: {e:#}"));
+        match self.accounts.record(id, captured, proto_data, captured_at) {
+            Ok(paths) if !paths.is_empty() => {
+                if let Some(dir) = paths[0].parent() {
+                    activity::info(format!(
+                        "{id}: updated auto-saved exports in {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => activity::warning(format!("Couldn't save {id} to disk: {e:#}")),
         }
         activity::success(format!(
             "{id}: captured {} {}",
@@ -713,7 +722,7 @@ mod tests {
             app_state: AppStateManager::new(AppState::new(), state_tx),
             ui_message_rx,
             log_packet_rx,
-            accounts: Accounts::new(Arc::new(AnimeGameData::new()), None),
+            accounts: Accounts::new(Arc::new(AnimeGameData::new()), None, None),
             sniffer: GameSniffer::new(),
             capture_cancel_token: None,
             capture_run: 0,

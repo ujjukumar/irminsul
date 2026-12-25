@@ -251,14 +251,20 @@ pub struct Accounts {
     game_data: Arc<AnimeGameData>,
     accounts: IndexMap<AccountId, Account>,
     save_dir: Option<PathBuf>,
+    export_dir: Option<PathBuf>,
 }
 
 impl Accounts {
-    pub fn new(game_data: Arc<AnimeGameData>, save_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        game_data: Arc<AnimeGameData>,
+        save_dir: Option<PathBuf>,
+        export_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             game_data,
             accounts: IndexMap::new(),
             save_dir,
+            export_dir,
         }
     }
 
@@ -290,7 +296,14 @@ impl Accounts {
             }
             match self.load_file(&path) {
                 Ok(id) => loaded.push(id),
-                Err(e) => errors.push(format!("Couldn't load saved account {name}: {e:#}")),
+                Err(e) => match archive_incompatible(&dir, &path) {
+                    Ok(archived) => errors.push(format!(
+                        "Couldn't load saved account {name}: {e:#} (moved it to {archived:?})"
+                    )),
+                    Err(move_err) => errors.push(format!(
+                        "Couldn't load saved account {name}: {e:#} (couldn't move it aside: {move_err})"
+                    )),
+                },
             }
         }
 
@@ -328,20 +341,53 @@ impl Accounts {
         Ok(id)
     }
 
-    /// Stores freshly captured data for an account and saves it.
+    /// Stores freshly captured data for an account, saves it, and updates its
+    /// auto-exported files. Returns the export files that were written.
     pub fn record(
         &mut self,
         id: AccountId,
         captured: Captured,
         proto_data: Vec<u8>,
         captured_at: DateTime<Local>,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         let game_data = self.game_data.clone();
         self.accounts
             .entry(id)
             .or_insert_with(|| Account::new(game_data))
             .store(captured, proto_data, captured_at);
-        self.save(id)
+        self.save(id)?;
+        self.auto_export(id)
+    }
+
+    /// Re-exports an account into the exports folder, replacing any files
+    /// from its previous capture.
+    pub fn auto_export(&self, id: AccountId) -> Result<Vec<PathBuf>> {
+        let AccountId::Uid(uid) = id else {
+            return Ok(Vec::new());
+        };
+        let (Some(dir), Some(account)) = (&self.export_dir, self.accounts.get(&id)) else {
+            return Ok(Vec::new());
+        };
+        let summary = account.summary(id);
+        let mut written = Vec::new();
+
+        if summary.items.is_some() && summary.characters.is_some() {
+            let json = account
+                .data
+                .export_genshin_optimizer(&ExportSettings::complete())?;
+            let path = dir.join(format!("uid-{uid}.json"));
+            write_atomic(&path, &json)?;
+            written.push(path);
+        }
+
+        if summary.achievements.is_some() {
+            let json = account.data.export_achievements()?;
+            let path = dir.join(format!("uid-{uid}-achievements.json"));
+            write_atomic(&path, &json)?;
+            written.push(path);
+        }
+
+        Ok(written)
     }
 
     fn save_path(&self, uid: u32) -> Option<PathBuf> {
@@ -440,6 +486,26 @@ impl Accounts {
             .data
             .export_genshin_optimizer(settings)
     }
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("couldn't create {dir:?}"))?;
+    }
+    let tmp_path = path.with_extension("tmp");
+    fs::write(&tmp_path, contents).with_context(|| format!("couldn't create {tmp_path:?}"))?;
+    fs::rename(&tmp_path, path).with_context(|| format!("couldn't write {path:?}"))?;
+    Ok(())
+}
+
+/// Moves a save file that can no longer be decoded out of the way so it is
+/// only reported once instead of on every startup.
+fn archive_incompatible(dir: &Path, path: &Path) -> io::Result<PathBuf> {
+    let archive_dir = dir.join("incompatible");
+    fs::create_dir_all(&archive_dir)?;
+    let dest = archive_dir.join(path.file_name().unwrap_or_default());
+    fs::rename(path, &dest)?;
+    Ok(dest)
 }
 
 /// Detects the account that owns a set of item or character GUIDs.
@@ -575,7 +641,7 @@ mod tests {
         let game_data = Arc::new(AnimeGameData::new());
         let id = AccountId::Uid(812_345_678);
 
-        let mut accounts = Accounts::new(game_data.clone(), Some(dir.path().to_path_buf()));
+        let mut accounts = Accounts::new(game_data.clone(), Some(dir.path().to_path_buf()), None);
         record_packet(
             &mut accounts,
             id,
@@ -589,7 +655,7 @@ mod tests {
             characters_packet(812_345_678, 3),
         );
 
-        let mut reloaded = Accounts::new(game_data, Some(dir.path().to_path_buf()));
+        let mut reloaded = Accounts::new(game_data, Some(dir.path().to_path_buf()), None);
         let (loaded, errors) = reloaded.load_saved();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(loaded, [id]);
@@ -608,7 +674,7 @@ mod tests {
         let game_data = Arc::new(AnimeGameData::new());
         let id = AccountId::Uid(812_345_678);
 
-        let mut accounts = Accounts::new(game_data.clone(), Some(dir.path().to_path_buf()));
+        let mut accounts = Accounts::new(game_data.clone(), Some(dir.path().to_path_buf()), None);
         record_packet(
             &mut accounts,
             id,
@@ -618,14 +684,14 @@ mod tests {
         accounts.forget(id).unwrap();
         assert!(accounts.summaries().is_empty());
 
-        let mut reloaded = Accounts::new(game_data, Some(dir.path().to_path_buf()));
+        let mut reloaded = Accounts::new(game_data, Some(dir.path().to_path_buf()), None);
         assert!(reloaded.load_saved().0.is_empty());
     }
 
     #[test]
     fn accounts_are_kept_apart() {
         let game_data = Arc::new(AnimeGameData::new());
-        let mut accounts = Accounts::new(game_data, None);
+        let mut accounts = Accounts::new(game_data, None, None);
         let first = AccountId::Uid(812_345_678);
         let second = AccountId::Uid(612_345_678);
 
@@ -652,6 +718,7 @@ mod tests {
         let mut accounts = Accounts::new(
             Arc::new(AnimeGameData::new()),
             Some(dir.path().to_path_buf()),
+            None,
         );
         record_packet(
             &mut accounts,
@@ -661,5 +728,99 @@ mod tests {
         );
 
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn completed_captures_update_auto_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("accounts");
+        let export_dir = dir.path().join("exports");
+        let game_data = Arc::new(AnimeGameData::new());
+        let id = AccountId::Uid(812_345_678);
+        let mut accounts = Accounts::new(game_data, Some(save_dir), Some(export_dir.clone()));
+
+        fs::create_dir_all(&export_dir).unwrap();
+        let good_path = export_dir.join("uid-812345678.json");
+        fs::write(&good_path, "old export").unwrap();
+
+        record_packet(
+            &mut accounts,
+            id,
+            DataKind::Items,
+            items_packet(812_345_678, 12),
+        );
+        // Without characters there isn't a complete Genshin Optimizer export yet.
+        assert_eq!(fs::read_to_string(&good_path).unwrap(), "old export");
+
+        let characters_proto = characters_packet(812_345_678, 3);
+        let characters = Captured::parse(DataKind::Characters, &characters_proto).unwrap();
+        let written = accounts
+            .record(
+                id,
+                characters,
+                characters_proto,
+                Local.timestamp_opt(1_760_000_000, 0).unwrap(),
+            )
+            .unwrap();
+        assert!(written.contains(&good_path));
+        let good: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&good_path).unwrap()).unwrap();
+        assert_eq!(good["format"], "GOOD");
+        assert_eq!(good["version"], 3);
+
+        accounts
+            .record(
+                id,
+                Captured::Achievements(vec![Achievement {
+                    id: 8_100_001,
+                    status: 3,
+                    finish_timestamp: Some(1_700_000_000),
+                }]),
+                Vec::new(),
+                Local.timestamp_opt(1_760_000_000, 0).unwrap(),
+            )
+            .unwrap();
+        let achievements_path = export_dir.join("uid-812345678-achievements.json");
+        let achievements: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&achievements_path).unwrap()).unwrap();
+        assert_eq!(achievements["format"], "Irminsul achievements");
+        assert_eq!(achievements["achievements"][0]["id"], 8_100_001);
+        assert!(!export_dir.join("uid-812345678.tmp").exists());
+    }
+
+    #[test]
+    fn incompatible_saved_accounts_are_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uid-812345678.json.gz");
+        let saved = SavedAccount {
+            format: SAVE_FORMAT,
+            uid: 812_345_678,
+            items: Some(SavedCapture {
+                captured_at: 1_760_000_000,
+                proto_data: BASE64_STANDARD.encode(b"old protocol packet"),
+            }),
+            characters: None,
+            achievements: None,
+        };
+        let file = File::create(&path).unwrap();
+        let mut writer = GzEncoder::new(file, Compression::default());
+        serde_json::to_writer(&mut writer, &saved).unwrap();
+        writer.finish().unwrap();
+
+        let mut accounts = Accounts::new(
+            Arc::new(AnimeGameData::new()),
+            Some(dir.path().to_path_buf()),
+            None,
+        );
+        let (loaded, errors) = accounts.load_saved();
+        assert!(loaded.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(!path.exists());
+        assert!(
+            dir.path()
+                .join("incompatible")
+                .join("uid-812345678.json.gz")
+                .exists()
+        );
     }
 }

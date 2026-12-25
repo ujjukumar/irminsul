@@ -31,6 +31,29 @@ pub struct ExportSettings {
     pub min_weapon_rarity: u32,
 }
 
+impl ExportSettings {
+    /// Includes every captured character, artifact, weapon and material
+    /// regardless of the user's export filters.
+    pub fn complete() -> Self {
+        Self {
+            include_characters: true,
+            include_artifacts: true,
+            include_weapons: true,
+            include_materials: true,
+            fake_initialize_4th_line: false,
+            min_character_level: 0,
+            min_character_ascension: 0,
+            min_character_constellation: 0,
+            min_artifact_level: 0,
+            min_artifact_rarity: 0,
+            min_weapon_level: 0,
+            min_weapon_refinement: 0,
+            min_weapon_ascension: 0,
+            min_weapon_rarity: 0,
+        }
+    }
+}
+
 pub struct PlayerData {
     game_data: Arc<AnimeGameData>,
     achievements: Vec<Achievement>,
