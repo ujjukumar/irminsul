@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -45,6 +46,19 @@ pub struct SavedAppState {
     log_raw_packets: bool,
     #[serde(default)]
     tracing_level: TracingLevel,
+    #[serde(default)]
+    nicknames: HashMap<u32, String>,
+}
+
+impl SavedAppState {
+    /// The user's label for an account, if one has been set.
+    fn nickname(&self, uid: u32) -> Option<String> {
+        self.nicknames
+            .get(&uid)
+            .map(|nickname| nickname.trim())
+            .filter(|nickname| !nickname.is_empty())
+            .map(str::to_string)
+    }
 }
 
 impl Default for SavedAppState {
@@ -62,19 +76,20 @@ impl Default for SavedAppState {
                 min_artifact_level: 0,
                 min_artifact_rarity: 5,
                 min_weapon_level: 1,
-                min_weapon_refinement: 0,
+                min_weapon_refinement: 1,
                 min_weapon_ascension: 0,
                 min_weapon_rarity: 3,
             },
             auto_start_capture: false,
             log_raw_packets: false,
             tracing_level: Default::default(),
+            nicknames: HashMap::new(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
-enum OptimizerExportTarget {
+enum ExportTarget {
     None,
     Clipboard,
     File,
@@ -107,8 +122,17 @@ pub struct IrminsulApp {
     optimizer_save_dialog: Option<FileDialog>,
     optimizer_save_account: Option<AccountId>,
     optimizer_save_path: Option<PathBuf>,
-    optimizer_export_target: OptimizerExportTarget,
+    optimizer_export_target: ExportTarget,
+    achievement_export_rx: Option<oneshot::Receiver<Result<String>>>,
+    achievement_export_account: Option<AccountId>,
+    achievement_save_dialog: Option<FileDialog>,
+    achievement_save_account: Option<AccountId>,
+    achievement_save_path: Option<PathBuf>,
+    achievement_export_target: ExportTarget,
 
+    /// Set when the saved settings asked for capture to start on launch.
+    /// The start is delayed until the update check and data load finish.
+    auto_start_capture_pending: bool,
     restarting: bool,
 
     saved_state: SavedAppState,
@@ -135,6 +159,7 @@ fn start_async_runtime(
     egui_ctx: Context,
     log_packets_rx: watch::Receiver<bool>,
     capture_backend: capture::BackendType,
+    no_update: bool,
 ) -> (
     mpsc::UnboundedSender<Message>,
     watch::Receiver<AppState>,
@@ -147,13 +172,16 @@ fn start_async_runtime(
     let (wish_url_tx, wish_url_rx) = watch::channel(None);
     let mut updater_state_rx = state_rx.clone();
     let updater_ctx = egui_ctx.clone();
+    let update_tx = ui_message_tx.clone();
     thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         rt.block_on(async {
-            // Before starting the monitor, check for updates if not in debug mode
+            // Before starting the monitor, check for updates if not in debug mode.
             tracing::info!("Checking for update");
-            if let Err(e) = check_for_app_update(&state_tx, &mut ui_message_rx).await {
+            if let Err(e) =
+                check_for_app_update(&state_tx, &mut ui_message_rx, &update_tx, no_update).await
+            {
                 tracing::error!("error checking for update: {e}");
             }
 
@@ -203,6 +231,7 @@ impl IrminsulApp {
         cc: &eframe::CreationContext<'_>,
         mut tracing_reload_handle: ReloadHandle,
         capture_backend: capture::BackendType,
+        no_update: bool,
     ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         egui_material_icons::initialize(&cc.egui_ctx);
@@ -215,15 +244,21 @@ impl IrminsulApp {
         };
 
         tracing_reload_handle.set_filter(saved_state.tracing_level.get_filter());
-        let (log_packets_tx, log_packets_rx) = watch::channel(saved_state.log_raw_packets);
-        let (ui_message_tx, state_rx, wish_url_rx) =
-            start_async_runtime(cc.egui_ctx.clone(), log_packets_rx, capture_backend);
+        let (log_packets_tx, log_packets_rx) = watch::channel(false);
+        let (ui_message_tx, state_rx, wish_url_rx) = start_async_runtime(
+            cc.egui_ctx.clone(),
+            log_packets_rx,
+            capture_backend,
+            no_update,
+        );
 
-        if saved_state.auto_start_capture {
-            if let Err(e) = ui_message_tx.send(Message::StartCapture) {
-                tracing::error!("Failed to send auto start message: {e}");
-            }
-        }
+        // Raw packet logs are intentionally session-only: they can be very large
+        // and should never resume silently after a restart.
+        let auto_start_capture_pending = saved_state.auto_start_capture;
+        let saved_state = SavedAppState {
+            log_raw_packets: false,
+            ..saved_state
+        };
 
         // Bottom left is taken by the activity panel.  The margin keeps toasts
         // clear of the footer.
@@ -249,7 +284,14 @@ impl IrminsulApp {
             optimizer_save_dialog: None,
             optimizer_save_account: None,
             optimizer_save_path: None,
-            optimizer_export_target: OptimizerExportTarget::None,
+            optimizer_export_target: ExportTarget::None,
+            achievement_export_rx: None,
+            achievement_export_account: None,
+            achievement_save_dialog: None,
+            achievement_save_account: None,
+            achievement_save_path: None,
+            achievement_export_target: ExportTarget::None,
+            auto_start_capture_pending,
             restarting: false,
             state_rx,
             wish_url_rx,
@@ -260,6 +302,11 @@ impl IrminsulApp {
 impl eframe::App for IrminsulApp {
     /// Called by the framework to save state before shutdown.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // A blank label is the same as no label; don't store empty entries.
+        self.saved_state.nicknames.retain(|_, nickname| {
+            *nickname = nickname.trim().to_string();
+            !nickname.is_empty()
+        });
         eframe::set_value(storage, eframe::APP_KEY, &self.saved_state);
     }
 
@@ -273,6 +320,9 @@ impl eframe::App for IrminsulApp {
         self.toasts.show(ctx);
         if let Some(optimizer_save_dialog) = &mut self.optimizer_save_dialog {
             optimizer_save_dialog.update(ctx);
+        }
+        if let Some(achievement_save_dialog) = &mut self.achievement_save_dialog {
+            achievement_save_dialog.update(ctx);
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -320,23 +370,35 @@ impl eframe::App for IrminsulApp {
                     }
                 }
 
-                ui.horizontal(|ui| {
+                let panel_height = (ui.available_height() - 28.).max(0.);
+                ui.horizontal_top(|ui| {
                     ui.add_space(525.);
                     let state = self.state_rx.borrow_and_update().clone();
-                    ui.vertical(|ui| match state.state {
-                        State::Starting => (),
-                        State::CheckingForUpdate => self.checking_for_update_ui(ui),
-                        State::WaitingForUpdateConfirmation(status) => {
-                            self.waiting_for_update_confirmation_ui(ui, status)
+                    if matches!(state.state, State::Main) && self.auto_start_capture_pending {
+                        self.auto_start_capture_pending = false;
+                        if let Err(e) = self.ui_message_tx.send(Message::StartCapture) {
+                            tracing::error!("Failed to send auto start message: {e}");
                         }
-                        State::Updating => self.updating_ui(ui),
-                        State::Updated { needs_caps } => self.updated_ui(ui, needs_caps),
-                        State::CheckingForData => self.checking_for_data_ui(ui),
-                        State::WaitingForDownloadConfirmation(confirmation_type) => {
-                            self.waiting_for_download_confirmation_ui(ui, confirmation_type)
-                        }
-                        State::Downloading => self.load_data_ui(ui),
-                        State::Main => self.main_ui(ui, &state),
+                    }
+                    ui.vertical(|ui| {
+                        ScrollArea::vertical()
+                            .max_height(panel_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| match state.state {
+                                State::Starting => (),
+                                State::CheckingForUpdate => self.checking_for_update_ui(ui),
+                                State::WaitingForUpdateConfirmation(status) => {
+                                    self.waiting_for_update_confirmation_ui(ui, status)
+                                }
+                                State::Updating => self.updating_ui(ui),
+                                State::Updated { needs_caps } => self.updated_ui(ui, needs_caps),
+                                State::CheckingForData => self.checking_for_data_ui(ui),
+                                State::WaitingForDownloadConfirmation(confirmation_type) => {
+                                    self.waiting_for_download_confirmation_ui(ui, confirmation_type)
+                                }
+                                State::Downloading => self.load_data_ui(ui),
+                                State::Main => self.main_ui(ui, &state),
+                            });
                     });
                 });
             });
@@ -362,7 +424,7 @@ impl eframe::App for IrminsulApp {
                         .clicked()
                     {
                         ui.ctx()
-                            .open_url(OpenUrl::new_tab("https://github.com/konkers/irminsul"));
+                            .open_url(OpenUrl::new_tab("https://github.com/ujjukumar/irminsul"));
                     }
 
                     let button = ui.add(
@@ -388,14 +450,22 @@ impl IrminsulApp {
             ui,
             |_ui| {},
             |ui| {
-                let button = ui.add(
+                // `Sides` lays out the right closure right-to-left, so Close comes first.
+                let close = ui.add(
                     Button::new(RichText::new(egui_material_icons::icons::ICON_CLOSE).size(24.))
                         .frame(false),
                 );
-                if button.clicked() {
+                if close.clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                button.rect.width()
+                let minimize = ui.add(
+                    Button::new(RichText::new(egui_material_icons::icons::ICON_MINIMIZE).size(24.))
+                        .frame(false),
+                );
+                if minimize.clicked() {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                close.rect.width() + ui.spacing().item_spacing.x + minimize.rect.width()
             },
         );
 
@@ -680,15 +750,19 @@ impl IrminsulApp {
         }
 
         for account in &app_state.accounts {
+            let nickname = match account.id {
+                AccountId::Uid(uid) => self.saved_state.nickname(uid),
+                _ => None,
+            };
             egui::Sides::new().show(
                 ui,
                 |ui| {
-                    ui.radio_value(
-                        &mut self.selected_account,
-                        Some(account.id),
-                        account.id.to_string(),
-                    )
-                    .on_hover_text("Export this account to Genshin Optimizer");
+                    let label = match &nickname {
+                        Some(nickname) => format!("{} ({nickname})", account.id),
+                        None => account.id.to_string(),
+                    };
+                    ui.radio_value(&mut self.selected_account, Some(account.id), label)
+                        .on_hover_text("Export this account to Genshin Optimizer");
                 },
                 |ui| {
                     if ui
@@ -717,6 +791,19 @@ impl IrminsulApp {
                     ));
                 }
             });
+            if let AccountId::Uid(uid) = account.id {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.);
+                    ui.label(RichText::new("Label:").size(12.).weak());
+                    let nickname = self.saved_state.nicknames.entry(uid).or_default();
+                    ui.add(
+                        egui::TextEdit::singleline(nickname)
+                            .desired_width(140.)
+                            .hint_text("optional name"),
+                    )
+                    .on_hover_text("Shown next to the UID instead of replacing it");
+                });
+            }
         }
     }
 
@@ -753,6 +840,9 @@ impl IrminsulApp {
             |_ui| {},
             |ui| {
                 if ui.button("Forget").clicked() {
+                    if let AccountId::Uid(uid) = id {
+                        self.saved_state.nicknames.remove(&uid);
+                    }
                     let _ = self.ui_message_tx.send(Message::ForgetAccount(id));
                     ui.close()
                 }
@@ -820,10 +910,7 @@ impl IrminsulApp {
                                 && let Some(id) = self.optimizer_save_account.take()
                             {
                                 self.optimizer_save_path = Some(path);
-                                self.genshin_optimizer_request_export(
-                                    id,
-                                    OptimizerExportTarget::File,
-                                );
+                                self.genshin_optimizer_request_export(id, ExportTarget::File);
                             }
 
                             if ui
@@ -833,10 +920,7 @@ impl IrminsulApp {
                                 .clicked()
                                 && let Some(id) = export_account
                             {
-                                self.genshin_optimizer_request_export(
-                                    id,
-                                    OptimizerExportTarget::Clipboard,
-                                );
+                                self.genshin_optimizer_request_export(id, ExportTarget::Clipboard);
                             }
                         },
                     );
@@ -845,7 +929,7 @@ impl IrminsulApp {
         });
     }
 
-    fn genshin_optimizer_request_export(&mut self, id: AccountId, target: OptimizerExportTarget) {
+    fn genshin_optimizer_request_export(&mut self, id: AccountId, target: ExportTarget) {
         let (tx, rx) = oneshot::channel();
         let _ = self.ui_message_tx.send(Message::ExportGenshinOptimizer(
             id,
@@ -858,8 +942,6 @@ impl IrminsulApp {
     }
 
     fn wish_ui(&mut self, ui: &mut egui::Ui) {
-        self.optimizer_handle_export(ui).toast_error(self);
-
         let wish_url = self.wish_url_rx.borrow_and_update().clone();
         ui.vertical(|ui| {
             egui::Sides::new().show(
@@ -871,13 +953,15 @@ impl IrminsulApp {
                 },
                 |ui| {
                     ui.add_enabled_ui(wish_url.is_some(), |ui| {
-                        if ui
+                        let button = ui
                             .button(egui_material_icons::icons::ICON_CONTENT_PASTE_GO)
-                            .clicked()
+                            .on_disabled_hover_text("Open Wish History in Genshin first");
+                        if button.clicked()
+                            && let Some(url) = wish_url.as_ref()
                         {
-                            if let Some(url) = wish_url {
-                                ui.ctx().copy_text(url);
-                            }
+                            ui.ctx().copy_text(url.clone());
+                            self.toasts.info("Wish history URL copied to clipboard");
+                            activity::success("Copied the wish history URL to the clipboard");
                         }
                     });
                 },
@@ -954,7 +1038,7 @@ impl IrminsulApp {
             |ui| {
                 if ui.button("New GitHub Issue").clicked() {
                     ui.ctx().open_url(OpenUrl::new_tab(
-                        "https://github.com/konkers/irminsul/issues/new",
+                        "https://github.com/ujjukumar/irminsul/issues/new",
                     ));
                     ui.close()
                 }
@@ -967,7 +1051,7 @@ impl IrminsulApp {
 
     fn capture_settings_modal(&mut self, ui: &mut egui::Ui) {
         ui.set_width(300.0);
-        ui.heading("Genshin Optimizer Settings");
+        ui.heading("Capture Settings");
         ui.separator();
         ui.checkbox(
             &mut self.saved_state.auto_start_capture,
@@ -989,110 +1073,115 @@ impl IrminsulApp {
         ui.set_width(300.0);
         ui.heading("Genshin Optimizer Settings");
         ui.separator();
-        ui.checkbox(
-            &mut self.saved_state.export_settings.include_characters,
-            "Characters",
-        );
-        ui.horizontal(|ui| {
-            ui.add_space(20.);
-            egui::Grid::new("char_options")
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.label("Min level".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_character_level)
-                            .range(1..=90),
-                    );
-                    ui.end_row();
-                    ui.label("Min ascension".to_string());
-                    ui.add(
-                        DragValue::new(
-                            &mut self.saved_state.export_settings.min_character_ascension,
-                        )
-                        .range(0..=6),
-                    );
-                    ui.end_row();
-                    ui.label("Min constellation".to_string());
-                    ui.add(
-                        DragValue::new(
-                            &mut self.saved_state.export_settings.min_character_constellation,
-                        )
-                        .range(0..=6),
-                    );
-                    ui.end_row();
+        let body_height = (ui.available_height() - 40.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .max_height(body_height)
+            .show(ui, |ui| {
+                ui.checkbox(
+                    &mut self.saved_state.export_settings.include_characters,
+                    "Characters",
+                );
+                ui.horizontal(|ui| {
+                    ui.add_space(20.);
+                    egui::Grid::new("char_options")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label("Min level".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_character_level)
+                                    .range(1..=90),
+                            );
+                            ui.end_row();
+                            ui.label("Min ascension".to_string());
+                            ui.add(
+                                DragValue::new(
+                                    &mut self.saved_state.export_settings.min_character_ascension,
+                                )
+                                .range(0..=6),
+                            );
+                            ui.end_row();
+                            ui.label("Min constellation".to_string());
+                            ui.add(
+                                DragValue::new(
+                                    &mut self.saved_state.export_settings.min_character_constellation,
+                                )
+                                .range(0..=6),
+                            );
+                            ui.end_row();
+                        });
                 });
-        });
-        ui.checkbox(
-            &mut self.saved_state.export_settings.include_artifacts,
-            "Artifacts",
-        );
-        ui.horizontal(|ui| {
-            ui.add_space(20.);
-            egui::Grid::new("artifact_options")
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.label("Min level".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_artifact_level)
-                            .range(0..=20),
-                    );
-                    ui.end_row();
-                    ui.label("Min rarity".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_artifact_rarity)
-                            .range(0..=6),
-                    );
-                    ui.end_row();
+                ui.checkbox(
+                    &mut self.saved_state.export_settings.include_artifacts,
+                    "Artifacts",
+                );
+                ui.horizontal(|ui| {
+                    ui.add_space(20.);
+                    egui::Grid::new("artifact_options")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label("Min level".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_artifact_level)
+                                    .range(0..=20),
+                            );
+                            ui.end_row();
+                            ui.label("Min rarity".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_artifact_rarity)
+                                    .range(0..=6),
+                            );
+                            ui.end_row();
+                        });
                 });
-        });
-        ui.checkbox(
-            &mut self.saved_state.export_settings.include_weapons,
-            "Weapons",
-        );
-        ui.horizontal(|ui| {
-            ui.add_space(20.);
-            egui::Grid::new("weapon_options")
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.label("Min level".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_weapon_level)
-                            .range(1..=90),
-                    );
-                    ui.end_row();
+                ui.checkbox(
+                    &mut self.saved_state.export_settings.include_weapons,
+                    "Weapons",
+                );
+                ui.horizontal(|ui| {
+                    ui.add_space(20.);
+                    egui::Grid::new("weapon_options")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label("Min level".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_weapon_level)
+                                    .range(1..=90),
+                            );
+                            ui.end_row();
 
-                    ui.label("Min refinement".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_weapon_refinement)
-                            .range(1..=5),
-                    );
-                    ui.end_row();
+                            ui.label("Min refinement".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_weapon_refinement)
+                                    .range(1..=5),
+                            );
+                            ui.end_row();
 
-                    ui.label("Min ascension".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_weapon_ascension)
-                            .range(0..=6),
-                    );
-                    ui.end_row();
+                            ui.label("Min ascension".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_weapon_ascension)
+                                    .range(0..=6),
+                            );
+                            ui.end_row();
 
-                    ui.label("Min rarity".to_string());
-                    ui.add(
-                        DragValue::new(&mut self.saved_state.export_settings.min_weapon_rarity)
-                            .range(1..=5),
-                    );
-                    ui.end_row();
+                            ui.label("Min rarity".to_string());
+                            ui.add(
+                                DragValue::new(&mut self.saved_state.export_settings.min_weapon_rarity)
+                                    .range(1..=5),
+                            );
+                            ui.end_row();
+                        });
                 });
-        });
-        ui.checkbox(
-            &mut self.saved_state.export_settings.include_materials,
-            "Materials",
-        );
-        ui.checkbox(
-            &mut self.saved_state.export_settings.fake_initialize_4th_line,
-            "Fake level-up 5* artifacts with unactivated stats (hover for more info)"
-        ).on_hover_text(
-            "Genshin Optimizer still internally treats 5* 3-liners like pre-6.0, where the new stat is \"hidden\" and unknown to GO's optimizer.\nThis is a temporary workaround by activating that last stat line, but to prevent unintended effects, the artifacts are set to level 4, mimicking the player leveling it up.\nThe last line *should* be the unlockable 4th line."
-        );
+                ui.checkbox(
+                    &mut self.saved_state.export_settings.include_materials,
+                    "Materials",
+                );
+                ui.checkbox(
+                    &mut self.saved_state.export_settings.fake_initialize_4th_line,
+                    "Fake level-up 5* artifacts with unactivated stats (hover for more info)"
+                ).on_hover_text(
+                    "Genshin Optimizer still internally treats 5* 3-liners like pre-6.0, where the new stat is \"hidden\" and unknown to GO's optimizer.\nThis is a temporary workaround by activating that last stat line, but to prevent unintended effects, the artifacts are set to level 4, mimicking the player leveling it up.\nThe last line *should* be the unlockable 4th line."
+                );
+            });
         ui.separator();
         egui::Sides::new().show(
             ui,
@@ -1106,11 +1195,21 @@ impl IrminsulApp {
     }
 
     fn optimizer_handle_export(&mut self, ui: &mut egui::Ui) -> Result<()> {
-        let Some(rx) = self.optimizer_export_rx.take() else {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let Some(mut rx) = self.optimizer_export_rx.take() else {
             return Ok(());
         };
 
-        let json = rx.blocking_recv()??;
+        let json = match rx.try_recv() {
+            Ok(result) => result?,
+            Err(TryRecvError::Empty) => {
+                self.optimizer_export_rx = Some(rx);
+                ui.ctx().request_repaint();
+                return Ok(());
+            }
+            Err(TryRecvError::Closed) => return Err(anyhow!("export task ended without a result")),
+        };
         let account = self
             .optimizer_export_account
             .take()
@@ -1118,18 +1217,22 @@ impl IrminsulApp {
             .unwrap_or_else(|| "Genshin Optimizer data".to_string());
 
         match self.optimizer_export_target {
-            OptimizerExportTarget::None => {
+            ExportTarget::None => {
                 tracing::warn!("Unexpected json export");
             }
-            OptimizerExportTarget::Clipboard => {
+            ExportTarget::Clipboard => {
                 self.optimizer_save_to_clipboard(ui, json, &account)?;
             }
-            OptimizerExportTarget::File => {
-                self.optimizer_save_to_file(json, &account)?;
+            ExportTarget::File => {
+                let path = self
+                    .optimizer_save_path
+                    .take()
+                    .ok_or_else(|| anyhow!("No save file path set"))?;
+                self.save_to_file(json, &account, &path)?;
             }
         }
 
-        self.optimizer_export_target = OptimizerExportTarget::None;
+        self.optimizer_export_target = ExportTarget::None;
         Ok(())
     }
 
@@ -1147,13 +1250,8 @@ impl IrminsulApp {
         Ok(())
     }
 
-    fn optimizer_save_to_file(&mut self, json: String, account: &str) -> Result<()> {
-        let path = self
-            .optimizer_save_path
-            .take()
-            .ok_or_else(|| anyhow!("No save file path set"))?;
-
-        let file = File::create(&path).with_context(|| format!("Unable to open file {path:?}"))?;
+    fn save_to_file(&mut self, json: String, account: &str, path: &Path) -> Result<()> {
+        let file = File::create(path).with_context(|| format!("Unable to open file {path:?}"))?;
         let mut writer = BufWriter::new(file);
         writer.write_all(json.as_bytes())?;
 
@@ -1162,9 +1260,123 @@ impl IrminsulApp {
         Ok(())
     }
 
-    fn achievement_ui(&self, ui: &mut egui::Ui, _app_state: &AppState) {
-        Self::section_header(ui, "Achievement Export");
-        ui.label("coming soon".to_string());
+    fn achievement_ui(&mut self, ui: &mut egui::Ui, app_state: &AppState) {
+        self.achievement_handle_export(ui).toast_error(self);
+
+        let selected = self.selected_account(app_state);
+        let export_account = selected
+            .filter(|account| account.achievements.is_some())
+            .map(|account| account.id);
+        let disabled_reason = match selected {
+            None => "Capture an account first",
+            Some(account) if account.achievements.is_none() => {
+                "No achievements captured for this account"
+            }
+            Some(_) => "",
+        };
+
+        egui::Sides::new().show(
+            ui,
+            |ui| Self::section_header(ui, "Achievement Export"),
+            |ui| {
+                ui.add_enabled_ui(
+                    export_account.is_some() && self.achievement_export_rx.is_none(),
+                    |ui| {
+                        let target = export_account.map(|id| id.to_string()).unwrap_or_default();
+
+                        if ui
+                            .button(icons::ICON_DOWNLOAD)
+                            .on_hover_text(format!("Save {target} to a file"))
+                            .on_disabled_hover_text(disabled_reason)
+                            .clicked()
+                            && let Some(id) = export_account
+                        {
+                            let now = Local::now();
+                            let mut achievement_save_dialog = FileDialog::new()
+                                .add_file_filter_extensions("JSON files", vec!["json"])
+                                .default_file_name(&format!(
+                                    "achievements_{}_{}.json",
+                                    id.file_tag(),
+                                    now.format("%Y-%m-%d_%H-%M")
+                                ));
+                            achievement_save_dialog.save_file();
+                            self.achievement_save_dialog = Some(achievement_save_dialog);
+                            self.achievement_save_account = Some(id);
+                        }
+
+                        if let Some(achievement_save_dialog) = &mut self.achievement_save_dialog
+                            && let Some(path) = achievement_save_dialog.take_picked()
+                            && let Some(id) = self.achievement_save_account.take()
+                        {
+                            self.achievement_save_path = Some(path);
+                            self.achievement_request_export(id, ExportTarget::File);
+                        }
+
+                        if ui
+                            .button(icons::ICON_CONTENT_PASTE_GO)
+                            .on_hover_text(format!("Copy {target} to the clipboard"))
+                            .on_disabled_hover_text(disabled_reason)
+                            .clicked()
+                            && let Some(id) = export_account
+                        {
+                            self.achievement_request_export(id, ExportTarget::Clipboard);
+                        }
+                    },
+                );
+            },
+        );
+        ui.label("Exports captured achievement IDs and completion fields as Irminsul JSON.");
+    }
+
+    fn achievement_request_export(&mut self, id: AccountId, target: ExportTarget) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.ui_message_tx.send(Message::ExportAchievements(id, tx));
+        self.achievement_export_account = Some(id);
+        self.achievement_export_target = target;
+        self.achievement_export_rx = Some(rx);
+    }
+
+    fn achievement_handle_export(&mut self, ui: &mut egui::Ui) -> Result<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let Some(mut rx) = self.achievement_export_rx.take() else {
+            return Ok(());
+        };
+        let json = match rx.try_recv() {
+            Ok(result) => result?,
+            Err(TryRecvError::Empty) => {
+                self.achievement_export_rx = Some(rx);
+                ui.ctx().request_repaint();
+                return Ok(());
+            }
+            Err(TryRecvError::Closed) => {
+                return Err(anyhow!("achievement export task ended without a result"));
+            }
+        };
+        let account = self
+            .achievement_export_account
+            .take()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "Achievements".to_string());
+
+        match self.achievement_export_target {
+            ExportTarget::None => tracing::warn!("Unexpected achievement export"),
+            ExportTarget::Clipboard => {
+                ui.ctx().copy_text(json);
+                self.toasts
+                    .info(format!("{account} achievements copied to clipboard"));
+                activity::success(format!("Copied {account} achievements to the clipboard"));
+            }
+            ExportTarget::File => {
+                let path = self
+                    .achievement_save_path
+                    .take()
+                    .ok_or_else(|| anyhow!("No save file path set"))?;
+                self.save_to_file(json, &account, &path)?;
+            }
+        }
+        self.achievement_export_target = ExportTarget::None;
+        Ok(())
     }
 
     fn section_header(ui: &mut egui::Ui, name: &str) {

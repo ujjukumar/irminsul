@@ -83,7 +83,7 @@ pub fn create_capture(backend: BackendType) -> Result<Box<dyn CaptureBackend>> {
             {
                 Err(CaptureError::Capture {
                     has_captured: false,
-                    error: anyhow::anyhow!("Pktmon capture not supported on this build"),
+                    error: anyhow::anyhow!("Pcap capture not supported on this build"),
                 })
             }
         }

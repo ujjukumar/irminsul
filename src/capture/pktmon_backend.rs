@@ -39,8 +39,13 @@ impl PktmonBackend {
             .add_filter(filter)
             .map_err(|e| CaptureError::Filter(e.into()))?;
 
+        let stream = capture.stream().map_err(|e| CaptureError::Capture {
+            has_captured: false,
+            error: e.into(),
+        })?;
+
         Ok(Self {
-            stream: Box::new(capture.stream().unwrap().boxed().fuse()),
+            stream: Box::new(stream.boxed().fuse()),
         })
     }
 }

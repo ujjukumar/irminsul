@@ -58,6 +58,8 @@ tokio-util = "0.7.16"
 tracing = { version = "0.1.41" }
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+semver = "1.0.28"
+sha2 = "0.10.9"
 
 [target.'cfg(windows)'.dependencies]
 pktmon = { version = "0.6.2", features = ["tokio"] }

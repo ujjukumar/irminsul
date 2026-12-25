@@ -40,6 +40,38 @@ pub struct PlayerData {
     character_equip_guid_map: HashMap<u64, u32>,
 }
 
+/// Serialize captured achievements as Irminsul JSON.
+///
+/// The raw achievement fields are kept so the export stays lossless and does
+/// not pretend Irminsul has names or categories it cannot decode.
+fn achievements_to_json(achievements: &[Achievement]) -> Result<String> {
+    #[derive(Serialize)]
+    struct ExportedAchievement {
+        id: u32,
+        status: u32,
+        finish_timestamp: Option<u32>,
+    }
+    #[derive(Serialize)]
+    struct AchievementExport {
+        format: &'static str,
+        version: u32,
+        achievements: Vec<ExportedAchievement>,
+    }
+
+    Ok(serde_json::to_string(&AchievementExport {
+        format: "Irminsul achievements",
+        version: 1,
+        achievements: achievements
+            .iter()
+            .map(|achievement| ExportedAchievement {
+                id: achievement.id,
+                status: achievement.status,
+                finish_timestamp: achievement.finish_timestamp,
+            })
+            .collect(),
+    })?)
+}
+
 impl PlayerData {
     pub fn new(game_data: Arc<AnimeGameData>) -> Self {
         Self {
@@ -68,6 +100,10 @@ impl PlayerData {
 
     pub fn process_items(&mut self, items: &[Item]) {
         self.items = items.into();
+    }
+
+    pub fn export_achievements(&self) -> Result<String> {
+        achievements_to_json(&self.achievements)
     }
 
     pub fn export_genshin_optimizer(&self, settings: &ExportSettings) -> Result<String> {
@@ -247,7 +283,7 @@ impl PlayerData {
                     .collect();
                 let total_rolls = artifact.append_prop_id_list.len() as u32;
 
-                let level = artifact.level - 1;
+                let level = artifact.level.saturating_sub(1);
                 let rarity = artifact_data.rarity;
                 let astral_mark = artifact.starred;
                 let elixir_crafted = !artifact.elixer_choices.is_empty();
@@ -347,5 +383,46 @@ impl PlayerData {
                 Some((good::to_good_key(name), material.count))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn achievements_export_keeps_the_captured_fields() {
+        let achievements = [
+            Achievement {
+                id: 8_100_001,
+                status: 3,
+                finish_timestamp: Some(1_700_000_000),
+            },
+            Achievement {
+                id: 8_100_002,
+                status: 1,
+                finish_timestamp: None,
+            },
+        ];
+
+        let json = achievements_to_json(&achievements).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(value["format"], "Irminsul achievements");
+        assert_eq!(value["version"], 1);
+        let exported = value["achievements"].as_array().unwrap();
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0]["id"], 8_100_001);
+        assert_eq!(exported[0]["status"], 3);
+        assert_eq!(exported[0]["finish_timestamp"], 1_700_000_000);
+        assert!(exported[1]["finish_timestamp"].is_null());
+    }
+
+    #[test]
+    fn achievements_export_of_nothing_is_still_valid_json() {
+        assert_eq!(
+            achievements_to_json(&[]).unwrap(),
+            r#"{"format":"Irminsul achievements","version":1,"achievements":[]}"#
+        );
     }
 }

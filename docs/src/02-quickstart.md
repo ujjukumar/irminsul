@@ -2,7 +2,7 @@
 
 ## Download Irminsul
 
-The latest Irminsul release can always be found on the [Irminsul GitHub Released Page](https://github.com/konkers/irminsul/releases). Grab the file for your platform, not either of the "Source code" archives:
+The latest Irminsul release can always be found on the [Irminsul GitHub Released Page](https://github.com/ujjukumar/irminsul/releases). Grab the file for your platform, not either of the "Source code" archives:
 
 - Windows: `irminsul-windows-x64.exe`
 - Linux: `irminsul-linux-x64`

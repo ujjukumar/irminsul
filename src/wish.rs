@@ -1,5 +1,6 @@
 // Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex "&{$((New-Object System.Net.WebClient).DownloadString('https://gist.github.com/MadeBaruna/1d75c1d37d19eca71591ec8a31178235/raw/getlink.ps1'))} global"
 
+use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -22,6 +23,8 @@ pub struct Wish {
     debouncer: AsyncDebouncer<RecommendedWatcher>,
     file_events: mpsc::Receiver<Result<Vec<DebouncedEvent>, Vec<async_watcher::notify::Error>>>,
     prev_url: String,
+    /// The log directories that are currently being watched.
+    watched_log_dirs: HashSet<PathBuf>,
 }
 
 impl Wish {
@@ -37,41 +40,91 @@ impl Wish {
             debouncer,
             file_events,
             prev_url: String::new(),
+            watched_log_dirs: HashSet::new(),
         })
     }
 
     pub async fn monitor(&mut self) -> Result<()> {
-        let output_log_path = output_log_path()?;
-
-        self.debouncer
-            .watcher()
-            .watch(&output_log_path, RecursiveMode::NonRecursive)?;
+        // The game creates output_log.txt when it starts, so watching the file
+        // itself would fail (and stop the wish watcher for good) whenever the
+        // game hasn't run yet or this isn't Windows.  Watch the containing
+        // directories instead, and retry the ones that don't exist yet.
+        self.watch_log_dirs();
 
         if let Err(e) = self.handle_log_update().await {
             tracing::info!("handle log didn't find web cache dir: {e}");
         }
 
-        while let Some(Ok(events)) = self.file_events.recv().await {
-            for event in events {
-                if event.path == output_log_path {
-                    if let Err(e) = self.handle_log_update().await {
-                        tracing::info!("handle log didn't find web cache dir: {e}");
+        let mut retry = tokio::time::interval(Duration::from_secs(5));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                event = self.file_events.recv() => match event {
+                    Some(Ok(events)) => {
+                        for event in events {
+                            if output_log_candidates().iter().any(|path| path == &event.path) {
+                                if let Err(e) = self.handle_log_update().await {
+                                    tracing::info!("handle log didn't find web cache dir: {e}");
+                                }
+                            } else if let Some(web_cache_dir) = &self.web_cache_path
+                                && &event.path == web_cache_dir
+                            {
+                                if let Err(e) = self.handle_web_cache_dir_update().await {
+                                    tracing::info!("no url found in web cache dir: {e}");
+                                }
+                            }
+                        }
                     }
-                } else if let Some(web_cache_dir) = &self.web_cache_path
-                    && &event.path == web_cache_dir
-                {
-                    if let Err(e) = self.handle_web_cache_dir_update().await {
-                        tracing::info!("no url found in web cache dir: {e}");
+                    Some(Err(errors)) => {
+                        for error in errors {
+                            tracing::debug!("file watcher error: {error}");
+                        }
                     }
-                }
+                    None => break,
+                },
+                _ = retry.tick() => self.watch_log_dirs(),
             }
         }
 
         Ok(())
     }
 
+    /// Watches the directories that contain the game's output log, so the log
+    /// is noticed when the game creates it.
+    fn watch_log_dirs(&mut self) {
+        for path in output_log_candidates() {
+            let Some(dir) = path.parent() else {
+                continue;
+            };
+            if self.watched_log_dirs.contains(dir) || !dir.exists() {
+                continue;
+            }
+            match self
+                .debouncer
+                .watcher()
+                .watch(dir, RecursiveMode::NonRecursive)
+            {
+                Ok(()) => {
+                    tracing::debug!("watching log directory {dir:?}");
+                    self.watched_log_dirs.insert(dir.to_path_buf());
+                }
+                Err(e) => tracing::debug!("could not watch log directory {dir:?}: {e}"),
+            }
+        }
+    }
+
     async fn handle_log_update(&mut self) -> Result<()> {
         tracing::debug!("output log path changed");
+
+        // Follow the client that is actually installed, which can differ from
+        // the first candidate if the game was installed after startup.
+        if let Some(path) = output_log_candidates()
+            .into_iter()
+            .find(|path| path.exists())
+        {
+            self.output_log_path = path;
+        }
 
         let web_cache_path = self.get_web_cache_path().await?;
 
@@ -162,12 +215,46 @@ impl Wish {
 }
 
 fn output_log_path() -> Result<PathBuf> {
-    let user_profile = env::var("userprofile").context("could not find userprofile var")?;
-    let mut output_log_path = PathBuf::from(user_profile);
-    // TODO: support Chinese version path
-    output_log_path.push("AppData/LocalLow/miHoYo/Genshin Impact/output_log.txt");
+    let candidates = output_log_candidates();
+    candidates
+        .iter()
+        .find(|path| path.exists())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+        .ok_or_else(|| anyhow!("could not determine the user profile directory"))
+}
 
-    Ok(output_log_path)
+/// Every place the game may write its log, in preference order.
+fn output_log_candidates() -> Vec<PathBuf> {
+    // The game writes its log under AppData/LocalLow. The profile directory is
+    // read from the environment so that non-ASCII user names (for example
+    // Chinese ones) work, and the Chinese client directory is checked as well.
+    let mut roots = Vec::new();
+    for var in ["USERPROFILE", "HOME"] {
+        if let Ok(value) = env::var(var) {
+            if !value.is_empty() {
+                roots.push(PathBuf::from(value));
+            }
+        }
+    }
+
+    candidate_log_paths(&roots)
+}
+
+fn candidate_log_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for root in roots {
+        for client in ["Genshin Impact", "原神"] {
+            candidates.push(
+                root.join("AppData")
+                    .join("LocalLow")
+                    .join("miHoYo")
+                    .join(client)
+                    .join("output_log.txt"),
+            );
+        }
+    }
+    candidates
 }
 
 async fn get_web_cache_dir(data_dir: PathBuf) -> Result<PathBuf> {
@@ -215,4 +302,32 @@ async fn validate_url(url: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_candidates_cover_both_clients() {
+        let root = PathBuf::from("C:/Users/test");
+        let candidates = candidate_log_paths(std::slice::from_ref(&root));
+
+        assert_eq!(candidates.len(), 2);
+        assert!(
+            candidates[0].ends_with(
+                PathBuf::from("miHoYo")
+                    .join("Genshin Impact")
+                    .join("output_log.txt")
+            )
+        );
+        assert!(
+            candidates[1].ends_with(PathBuf::from("miHoYo").join("原神").join("output_log.txt"))
+        );
+    }
+
+    #[test]
+    fn log_candidates_are_absent_without_a_profile_directory() {
+        assert!(candidate_log_paths(&[]).is_empty());
+    }
 }

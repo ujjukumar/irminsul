@@ -60,6 +60,7 @@ pub enum Message {
     StartCapture,
     StopCapture,
     ExportGenshinOptimizer(AccountId, ExportSettings, oneshot::Sender<Result<String>>),
+    ExportAchievements(AccountId, oneshot::Sender<Result<String>>),
     ForgetAccount(AccountId),
 }
 
@@ -104,6 +105,9 @@ impl AppState {
 struct Args {
     #[arg(long, default_value_t = false)]
     no_admin: bool,
+
+    #[arg(long, default_value_t = false)]
+    no_update: bool,
 
     #[arg(
         long = "capture-backend",
@@ -196,6 +200,7 @@ fn main() -> eframe::Result {
                 cc,
                 reload_handle,
                 capture_backend,
+                args.no_update,
             )))
         }),
     )

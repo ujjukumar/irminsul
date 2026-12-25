@@ -407,10 +407,26 @@ impl Accounts {
     }
 
     pub fn summaries(&self) -> Vec<AccountSummary> {
-        self.accounts
+        let mut summaries: Vec<_> = self
+            .accounts
             .iter()
             .map(|(id, account)| account.summary(*id))
-            .collect()
+            .collect();
+        summaries.sort_by(|left, right| {
+            right
+                .last_captured()
+                .cmp(&left.last_captured())
+                .then_with(|| left.id.file_tag().cmp(&right.id.file_tag()))
+        });
+        summaries
+    }
+
+    pub fn export_achievements(&self, id: AccountId) -> Result<String> {
+        self.accounts
+            .get(&id)
+            .ok_or_else(|| anyhow!("No captured data for {id}"))?
+            .data
+            .export_achievements()
     }
 
     pub fn export_genshin_optimizer(

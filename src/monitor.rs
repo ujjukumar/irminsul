@@ -107,7 +107,7 @@ struct Session {
     account: Option<AccountId>,
     /// Achievements don't identify their account, so they wait here when
     /// they arrive before data that does.
-    pending_achievements: Option<(Vec<Achievement>, Vec<u8>)>,
+    pending_achievements: Option<(Vec<Achievement>, Vec<u8>, DateTime<Local>)>,
     captured: HashSet<DataKind>,
     announced_ready: bool,
 }
@@ -199,6 +199,9 @@ impl Monitor {
             Message::ExportGenshinOptimizer(id, settings, reply_tx) => {
                 let _ = reply_tx.send(self.accounts.export_genshin_optimizer(id, &settings));
             }
+            Message::ExportAchievements(id, reply_tx) => {
+                let _ = reply_tx.send(self.accounts.export_achievements(id));
+            }
             Message::ForgetAccount(id) => {
                 match self.accounts.forget(id) {
                     Ok(()) => activity::info(format!("Forgot the captured data for {id}")),
@@ -239,6 +242,8 @@ impl Monitor {
             return;
         };
         cancel_token.cancel();
+        self.session = Session::default();
+        self.capture_stats = CaptureStats::default();
         self.app_state.update_capturing_state(false);
         self.set_link(LinkStatus::Stopped);
         activity::info("Packet capture stopped");
@@ -486,7 +491,8 @@ impl Monitor {
                         now,
                     ),
                     None => {
-                        self.session.pending_achievements = Some((achievements, command.proto_data))
+                        self.session.pending_achievements =
+                            Some((achievements, command.proto_data, now))
                     }
                 }
             }
@@ -496,16 +502,30 @@ impl Monitor {
     /// Works out which account the current login belongs to from the GUIDs
     /// of its items or characters.
     fn identify_account(&mut self, guids: impl IntoIterator<Item = u64>) -> AccountId {
-        if let Some(id) = self.session.account {
-            return id;
-        }
-
-        let id = match accounts::uid_from_guids(guids) {
-            Some(uid) => {
+        let detected_uid = accounts::uid_from_guids(guids);
+        let id = match (self.session.account, detected_uid) {
+            (Some(id @ AccountId::Uid(_)), _) => id,
+            // A UID seen later in the session upgrades the temporary session id.
+            (Some(AccountId::Session(session)), Some(uid)) => {
+                let temporary = AccountId::Session(session);
+                if self.accounts.summary(temporary).is_some() {
+                    if let Err(e) = self.accounts.forget(temporary) {
+                        activity::warning(format!(
+                            "Couldn't remove the temporary {temporary}: {e:#}"
+                        ));
+                    }
+                    self.app_state
+                        .update_accounts(self.accounts.summaries(), None);
+                }
                 activity::info(format!("Logged in as UID {uid}"));
                 AccountId::Uid(uid)
             }
-            None => {
+            (None, Some(uid)) => {
+                activity::info(format!("Logged in as UID {uid}"));
+                AccountId::Uid(uid)
+            }
+            (Some(id @ AccountId::Session(_)), None) => id,
+            (None, None) => {
                 let id = AccountId::Session(self.session.id);
                 activity::log(
                     Level::Warning,
@@ -519,12 +539,14 @@ impl Monitor {
         };
         self.session.account = Some(id);
 
-        if let Some((achievements, proto_data)) = self.session.pending_achievements.take() {
+        if let Some((achievements, proto_data, captured_at)) =
+            self.session.pending_achievements.take()
+        {
             self.record(
                 id,
                 Captured::Achievements(achievements),
                 proto_data,
-                Local::now(),
+                captured_at,
             );
         }
 
@@ -676,4 +698,61 @@ fn load_keys() -> Result<HashMap<u16, Vec<u8>>> {
     keys.iter()
         .map(|(key, value)| -> Result<_, _> { Ok((*key, BASE64_STANDARD.decode(value)?)) })
         .collect::<Result<HashMap<_, _>>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_monitor() -> Monitor {
+        let (state_tx, _state_rx) = watch::channel(AppState::new());
+        let (_ui_message_tx, ui_message_rx) = mpsc::unbounded_channel();
+        let (_log_packet_tx, log_packet_rx) = watch::channel(false);
+        let (packet_tx, packet_rx) = mpsc::unbounded_channel();
+        let (capture_event_tx, capture_event_rx) = mpsc::unbounded_channel();
+
+        Monitor {
+            app_state: AppStateManager::new(AppState::new(), state_tx),
+            ui_message_rx,
+            log_packet_rx,
+            accounts: Accounts::new(Arc::new(AnimeGameData::new()), None),
+            sniffer: GameSniffer::new(),
+            capture_cancel_token: None,
+            capture_run: 0,
+            capture_stats: CaptureStats::default(),
+            packet_tx,
+            packet_rx,
+            capture_event_tx,
+            capture_event_rx,
+            capture_backend: crate::capture::DEFAULT_CAPTURE_BACKEND_TYPE,
+            session: Session::default(),
+            sessions_started: 0,
+        }
+    }
+
+    #[test]
+    fn a_detected_uid_replaces_the_temporary_session_account() {
+        let mut monitor = test_monitor();
+        monitor.session.id = 7;
+        let temporary = AccountId::Session(7);
+        monitor.session.account = Some(temporary);
+        monitor
+            .accounts
+            .record(
+                temporary,
+                Captured::Achievements(vec![Achievement::default()]),
+                Vec::new(),
+                Local::now(),
+            )
+            .unwrap();
+        assert!(monitor.accounts.summary(temporary).is_some());
+
+        let uid = 812_345_678;
+        let id = monitor
+            .identify_account((1..50).map(|sequence| ((uid as u64) << 32) | sequence as u64));
+
+        assert_eq!(id, AccountId::Uid(uid));
+        assert!(monitor.accounts.summary(temporary).is_none());
+        assert!(monitor.app_state.app_state.accounts.is_empty());
+    }
 }
